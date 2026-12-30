@@ -131,6 +131,8 @@ class NativePollWorker:
         )
         if getattr(context, "substitution", None) is not None:
             self.engine.bind_substitution(index, context.substitution.rule)
+        if getattr(context.transfer, "probe", None):
+            context.probe_host = context.transfer.probe.bind(self.engine, index)
         context.native_channel = index
 
     def register_prefetch(self, site, cap):
@@ -155,10 +157,10 @@ class NativePollWorker:
             index, dma_layer, target.log2phy.data_ptr(), site.mapping.numel() * site.mapping.element_size()
         )
 
-    def start_diagnostics(self, directory):
+    def start_diagnostics(self, directory, config, plan, runtime):
         from cpu_moe_compute.diagnostics.trace import DispatchTrace
 
-        self.trace = DispatchTrace(self.engine, directory)
+        self.trace = DispatchTrace(self.engine, directory, config, plan, runtime)
 
     def close(self):
         with self._close_lock:

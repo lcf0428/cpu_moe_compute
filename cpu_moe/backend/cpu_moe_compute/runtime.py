@@ -20,11 +20,14 @@ class CpuMissConfig:
     cpuinfer_threads: int
     max_num_tokens: int
     balance_mode: str = "cpu_only"
+    stats_dir: str | None = None
     threadpool_count = 1
     numa_nodes = host_weight_numa_node = native_dispatch_dma_cpu = None
     lrc_enabled = prefetch_enabled = False
 
     def __post_init__(self):
+        if self.stats_dir is not None and (not isinstance(self.stats_dir, str) or not self.stats_dir.strip()):
+            raise ValueError("stats_dir must be a nonempty directory or None")
         if self.balance_mode not in ("cpu_only", "legacy", "greedy"):
             raise ValueError(f"Unsupported CPU MoE balance_mode: {self.balance_mode!r}")
 
@@ -69,10 +72,10 @@ class CpuMoeRuntime:
         plan = NativeWeightPlan(resident, prepared, num_experts, num_slots)
         layer = CpuExpertExecution(self, len(self.layers), plan, mapping, top_k, hidden_size, intermediate_size)
         self.layers.append(layer)
-        if getattr(self.config, "diagnostics_enabled", False) and len(self.layers) == 1:
+        if self.config.stats_dir and len(self.layers) == 1:
             from cpu_moe_compute.dispatch.poll_submission import _WORKER
 
-            _WORKER.start_diagnostics(self.config.diagnostics_dir)
+            _WORKER.start_diagnostics(self.config.stats_dir, self.config, plan, self)
         return layer
 
     def calibrate_greedy(self, run_npu):
@@ -87,6 +90,10 @@ class CpuMoeRuntime:
         costs = calibrate(first.backend, first.plan, first.log2phy, run_npu)
         for layer in self.layers:
             layer.install_greedy(costs)
+        if self.config.stats_dir:
+            from cpu_moe_compute.dispatch.poll_submission import _WORKER
+
+            _WORKER.trace.set_costs(costs.diagnostic_costs() if costs is not None else None)
 
     def link_prefetch(self, source, target, gate, select):
         if self.config.prefetch_enabled:

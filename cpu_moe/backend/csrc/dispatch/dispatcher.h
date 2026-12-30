@@ -2,6 +2,7 @@
 #pragma once
 #include "cpu_moe_dispatch_api.h"
 #include "transfer/dma.h"
+#include "diagnostics/replay.h"
 #include "policy/admission.h"
 #include "policy/resident_substitution.h"
 #include <array>
@@ -28,6 +29,7 @@ public:
 
 private:
   struct Channel {
+    std::unique_ptr<ReplayProbe> probe;
     std::shared_ptr<ResidentSubstitution> substitution;
     uint32_t* flag; uint32_t seen = 0;
     bool prefetch = false; Id prefetch_cap = 0;
@@ -67,6 +69,8 @@ private:
   static constexpr int kHostToDevice = 1;
   static constexpr size_t kDmaTraceCapacity = 4096;
   using DmaTrace = std::array<uint64_t, 14>;
+  TraceQueue<ReplayRecord> replay_records_;
+  TraceQueue<DmaTrace> dma_records_;
   std::array<DmaTrace, kDmaTraceCapacity> dma_trace_{};
   std::atomic<bool> dma_trace_enabled_{false};
   std::atomic<size_t> dma_trace_size_{0}, dma_trace_active_{0}, dma_trace_dropped_{0};
@@ -149,16 +153,31 @@ private:
           }
           // The historical callback_enter marker now means native input observed.
           // Begin before admission so the full CPU startup path is measurable.
-          uint64_t task = api_->begin(c.layer);
+          // The compact trace needs task IDs but no per-phase lifecycle records.
+          uint64_t task;
+          if (c.probe) {
+            task = submitted_.load(std::memory_order_relaxed) + 1;
+            api_->context(task, c.layer);
+          } else {
+            task = api_->begin(c.layer);
+          }
           const Id rows = c.active_rows ? *c.active_rows : c.tokens;
           if (rows < 0 || rows > c.tokens) throw std::runtime_error("Invalid eager CPU MoE batch size");
           std::vector<std::pair<Id, Id>> loads;
+          uint64_t started = 0;
+          if (c.probe) {
+            c.probe->flush(replay_records_);
+            c.probe->begin(c, task, rows);
+            started = clock_ns(CLOCK_MONOTONIC);
+          }
           if (c.substitution) {
             // Save effective logical IDs before prepare masks resident routes for CPU.
             c.substitution->apply(c.ids, c.mapping, rows, c.map_size);
+            if (c.probe) c.probe->recount(c);
           }
           if (rows) loads = c.planner->prepare(c.ids, c.weights, c.mapping, rows, c.topk, c.id_size, c.map_size,
                                                 c.substitution.get());
+          if (c.probe) c.probe->finish(c, loads.size(), clock_ns(CLOCK_MONOTONIC) - started);
           demand_calls_.fetch_add(1, std::memory_order_relaxed);
           if (task) api_->mark(demand_transfer_phase(loads.size()));
           api_->mark("admission_end");
@@ -282,6 +301,14 @@ private:
       throw std::invalid_argument("Incompatible substitution buffers");
     c.substitution = std::move(rule);
   }
+  void bind_probe(unsigned index, uintptr_t device, uintptr_t host, uintptr_t launch) {
+    if (index >= count_.load() || !device || !host || !launch || !channels_[index]->dma_bound.load())
+      throw std::invalid_argument("Invalid CPU MoE probe");
+    auto& c = *channels_[index];
+    c.probe = std::make_unique<ReplayProbe>(device, host, launch, c.dma_layer->experts);
+  }
+  auto drain_replay() { return replay_records_.drain(); }
+  auto drain_dma() { return dma_records_.drain(); }
   void set_dma_capture(bool enabled) {
     std::lock_guard<std::mutex> lock(dma_trace_control_);
     dma_trace_enabled_.store(false, std::memory_order_release);
@@ -381,6 +408,9 @@ private:
     if (dma_.joinable()) dma_.join();
     if (native_dma_.load() && synchronize_stream_(reinterpret_cast<void*>(dma_stream_)))
       throw std::runtime_error("Cannot drain native DMA stream before freeing buffers");
+    // Worker.close has already synchronized the device and retained all owners.
+    for (unsigned i = 0; i < count_.load(); ++i)
+      if (channels_[i]->probe) channels_[i]->probe->flush(replay_records_);
     closed_ = true;
   }
   std::pair<uint64_t, uint64_t> stats() const { return {submitted_.load(), completed_.load()}; }

@@ -69,3 +69,25 @@ extern "C" void LaunchCpuMoeMappedCombine(void* host, void* device, void* output
     if (dtype == 0) CpuMoeMappedCombineBf16<<<2, nullptr, stream>>>(host, device, output, count);
     else CpuMoeMappedCombineFloat<<<2, nullptr, stream>>>(host, device, output, count);
 }
+
+// Optional replay-time markers. Keep each timestamp on a separate cache line
+// because the DMA stream and the compute stream may be executing concurrently.
+extern "C" __global__ __aicore__ void CpuMoeTimestamp(GM_ADDR address) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    uint64_t tick = AscendC::GetSystemCycle();
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 1> queue;
+    pipe.InitBuffer(queue, 1, 32);
+    auto data = queue.AllocTensor<uint64_t>();
+    data.SetValue(0, tick);
+    for (int i = 1; i < 4; ++i) data.SetValue(i, 0);
+    queue.EnQue(data);
+    data = queue.DeQue<uint64_t>();
+    AscendC::GlobalTensor<uint64_t> target;
+    target.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(address), 4);
+    AscendC::DataCopy(target, data, 4);
+    queue.FreeTensor(data);
+}
+extern "C" void LaunchCpuMoeTimestamp(void* target, void* stream) {
+    CpuMoeTimestamp<<<1, nullptr, stream>>>(target);
+}

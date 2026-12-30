@@ -24,6 +24,7 @@ class GraphTransferContext:
 
 class CpuExpertExecution:
     greedy = False
+    probe = None
 
     def __init__(self, runtime, layer_idx, plan, mapping, top_k, hidden_size, intermediate_size):
         from cpu_moe_compute._dispatch import NativeHostPlanner
@@ -53,6 +54,10 @@ class CpuExpertExecution:
         )
         self.backend = CpuExpertBackend(params, native_weights=NZWeights(*self.plan.nz_fields))
         self.backend._host_transfer = self
+        if getattr(config, "stats_dir", None):
+            from cpu_moe_compute.diagnostics.replay import DeviceProbe
+
+            self.probe = DeviceProbe(mapping.device)
         # Standalone callers predating balance_mode may still set a transfer cap.
         mode = getattr(config, "balance_mode", "legacy")
         self.greedy = mode == "greedy"
@@ -104,6 +109,8 @@ class CpuExpertExecution:
                 raise ValueError("Expected [tokens, experts] routing scores and one observation count")
         if self.greedy and self.native_planner is None:
             raise RuntimeError("Call calibrate_greedy before submitting CPU MoE work")
+        if self.probe:
+            self.probe.mark(0)
         valid = (ids >= 0) & (ids < self.log2phy.numel()) & (weights != 0)
         task = self.backend.submit(
             layer_idx=self.layer_idx,
@@ -112,7 +119,11 @@ class CpuExpertExecution:
             topk_weights=weights,
             substitution=substitution,
         )
+        if self.probe:
+            self.probe.mark(1)
         task.wait_for_weights()
+        if self.probe:
+            self.probe.mark(2)
         if self.prefetch is not None:
             try:
                 task.prefetch_ready = self.prefetch.submit(x, valid.any(dim=1))
@@ -125,4 +136,6 @@ class CpuExpertExecution:
         # Match the physical group sizes modeled in GreedyCosts, including padding.
         physical = torch.where(on_device, slots, 0) if self.greedy else slots.clamp_min(0)
         physical, scores = physical.to(ids.dtype), torch.where(on_device, weights, 0)
+        if self.probe:
+            self.probe.mark(3)
         return physical, scores, task

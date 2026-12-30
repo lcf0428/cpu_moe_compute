@@ -34,6 +34,7 @@ void NativeCpuDispatcher::dma(int cpu) {
       };
       // Preserve per-expert pipelining and FIFO: submit all fields of one
       // expert immediately, then the next. Never synchronize each expert.
+      if (c.probe) c.probe->mark_dma(7, dma_stream_);
       for (const auto& load : item.job.second) {
         if (load.first < 0 || size_t(load.first) >= c.dma_layer->slots ||
             load.second < 0 || size_t(load.second) >= c.dma_layer->experts)
@@ -46,6 +47,7 @@ void NativeCpuDispatcher::dma(int cpu) {
       if (timed) timing[8] = clock_ns(CLOCK_MONOTONIC);
       if (!item.job.second.empty()) copy(c.mapping_device, c.mapping, c.mapping_bytes);
       if (timed) timing[9] = clock_ns(CLOCK_MONOTONIC);
+      if (c.probe) c.probe->mark_dma(8, dma_stream_);
       // This queues the same value-based Torch NPU external-ready protocol
       // after weights, scale and mapping on the very same DMA stream.
       if (record_event_(reinterpret_cast<void*>(c.weight_ready), 1, 0,
@@ -56,10 +58,13 @@ void NativeCpuDispatcher::dma(int cpu) {
       if (!item.job.second.empty()) dma_jobs_.fetch_add(1, std::memory_order_release);
       if (timed) {
         timing[10] = clock_ns(CLOCK_MONOTONIC); timing[13] = clock_ns(CLOCK_THREAD_CPUTIME_ID);
-        size_t index = dma_trace_size_.load(std::memory_order_relaxed);
-        if (index < kDmaTraceCapacity) {
-          dma_trace_[index] = timing; dma_trace_size_.store(index + 1, std::memory_order_release);
-        } else dma_trace_dropped_.fetch_add(1, std::memory_order_relaxed);
+        if (c.probe) dma_records_.push(std::move(timing));
+        else {
+          size_t index = dma_trace_size_.load(std::memory_order_relaxed);
+          if (index < kDmaTraceCapacity) {
+            dma_trace_[index] = timing; dma_trace_size_.store(index + 1, std::memory_order_release);
+          } else dma_trace_dropped_.fetch_add(1, std::memory_order_relaxed);
+        }
       }
       dma_trace_active_.fetch_sub(1, std::memory_order_release);
     }

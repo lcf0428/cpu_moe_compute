@@ -177,3 +177,33 @@ def test_cpu_misses_keep_static_slots_and_skip_invalid_routes():
         assert planner.prepare(ids.data_ptr(), scores.data_ptr(), mapping.data_ptr(), 2, 3, 8, 8) == []
         assert ids.tolist() == expected
         assert mapping.tolist() == [-1, 1, -1, -1, 0, -1]
+
+
+def test_stats_switch_default_and_validation():
+    from cpu_moe_compute.runtime import CpuMissConfig
+
+    assert CpuMissConfig(1, 1).stats_dir is None
+    assert CpuMissConfig(1, 1, stats_dir="logs").stats_dir == "logs"
+    for bad in (True, 1, "", "  "):
+        with pytest.raises(ValueError, match="stats_dir"):
+            CpuMissConfig(1, 1, stats_dir=bad)
+
+
+def test_timing_boundaries_and_deferred_copy(monkeypatch):
+    from types import SimpleNamespace
+    from cpu_moe_compute.execution.expert_backend import _CpuExpertTask
+    from cpu_moe_compute.transfer import mapped_combine
+
+    events = []
+    probe = SimpleNamespace(mark=events.append, device=object())
+    transfer = SimpleNamespace(probe=probe)
+    host = Mock()
+    host.copy_.side_effect = lambda *a, **kw: events.append("copy")
+    context = SimpleNamespace(transfer=transfer, probe_host=host)
+    ready = Mock()
+    ready.wait.side_effect = lambda _: events.append("wait")
+    task = _CpuExpertTask(Mock(), None, None, ready, torch.ones(1), None, context)
+    monkeypatch.setattr(mapped_combine, "mapped_combine", lambda x, y: x + y)
+    torch.testing.assert_close(task.combine(torch.ones(1), task.wait()), torch.full((1,), 2.0))
+    assert events == [4, "wait", 5, 6, "copy"]
+    host.copy_.assert_called_once_with(probe.device, non_blocking=True)

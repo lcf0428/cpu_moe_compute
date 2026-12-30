@@ -16,3 +16,15 @@ extern "C" int CpuMoeMappedCombine(void* host, void* input, void* output, uint64
         std::fprintf(stderr, "CpuMoeMappedCombine failed: %s\n", error.what()); return -1;
     }
 }
+
+extern "C" void LaunchCpuMoeTimestamp(void*, void*);
+extern "C" int CpuMoeTimestampOnCurrentStream(void* target, uint8_t device) {
+    try {
+        auto stream = c10_npu::getCurrentNPUStream(device).stream(true);
+        LaunchCpuMoeTimestamp(target, stream);
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "CpuMoeTimestamp failed: %s\n", error.what());
+        return -1;
+    }
+}

@@ -156,6 +156,7 @@ class _CpuExpertTask:
         self._output_ready = output_ready
         self._inputs_ready = inputs_ready
         self._host_context = context
+        self._probe = getattr(context.transfer, "probe", None)
         self._input_published_event = input_published_event
         self._inputs_joined = False
         self._weight_wait_enqueued = False
@@ -184,7 +185,11 @@ class _CpuExpertTask:
     def combine(self, routed_out, cpu_output):
         from cpu_moe_compute.transfer.mapped_combine import mapped_combine
 
-        return mapped_combine(routed_out, cpu_output)
+        result = mapped_combine(routed_out, cpu_output)
+        if self._probe:
+            self._probe.mark(6)
+            self._host_context.probe_host.copy_(self._probe.device, non_blocking=True)
+        return result
 
     def wait(self) -> torch.Tensor:
         if not self._finished:
@@ -193,7 +198,11 @@ class _CpuExpertTask:
                 # A graph device dependency, not a host-side synchronize.
                 # CPU result writes must finish before mapped-host reads.
                 # 不是让当前 Python 线程同步等待计算。
+                if self._probe:
+                    self._probe.mark(4)
                 self._output_ready.wait(self._stream)
+                if self._probe:
+                    self._probe.mark(5)
                 if self.prefetch_ready is not None:
                     self.prefetch_ready.wait(self._stream)
             except BaseException as exc:

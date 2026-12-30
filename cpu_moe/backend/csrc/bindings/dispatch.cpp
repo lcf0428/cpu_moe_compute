@@ -9,6 +9,10 @@ PYBIND11_MODULE(_dispatch, m) {
   m.attr("native_dispatch_api_version") = 1;
   m.attr("CPU_TOKEN_TILE") = kt_nz::kTokenTile;
   py::class_<GreedyCosts>(m, "GreedyCosts")
+      .def("diagnostic_costs", [](const GreedyCosts& g) {
+        return py::make_tuple(g.cpu_start, g.cpu_expert, g.cpu_tile, g.cpu_route, g.copy, g.npu_expert,
+                              g.npu_tile, g.width, g.cpu_empty, g.npu_start, kt_nz::kTokenTile);
+      })
       .def(py::init<Id, Id, Id, Id, Id, Id, Id, Id, std::vector<Id>, std::vector<Id>>(),
            py::arg("cpu_start"), py::arg("cpu_expert"), py::arg("cpu_tile"), py::arg("cpu_route"),
            py::arg("copy"), py::arg("npu_expert"), py::arg("npu_tile"), py::arg("width"),
@@ -30,6 +34,12 @@ PYBIND11_MODULE(_dispatch, m) {
            py::arg("tokens"), py::arg("topk"), py::arg("id_size"), py::arg("map_size"),
            py::arg("substitution") = py::none());
   m.attr("NATIVE_CPU_MAX_CHANNELS") = NativeCpuDispatcher::kMaxChannels;
+  py::class_<ReplayRecord>(m, "ReplayRecord")
+      .def_readonly("substituted_counts", &ReplayRecord::substituted)
+      .def("values", [](const ReplayRecord& r) {
+        return py::make_tuple(r.task, r.layer, r.rows, r.active, r.routes, r.hits, r.copied, r.evicted,
+                              r.bytes, r.limit, r.planner_ns, r.graph, r.ticks, r.missing, r.cpu, r.groups);
+      });
   py::class_<ResidentSubstitution, std::shared_ptr<ResidentSubstitution>>(m, "ResidentSubstitution")
       .def(py::init<Id, Id, Id, double, uintptr_t, uintptr_t, uintptr_t>())
       .def("apply", &ResidentSubstitution::apply);
@@ -39,6 +49,9 @@ PYBIND11_MODULE(_dispatch, m) {
       .def("add_dma_layer", &NativeCpuDispatcher::add_dma_layer)
       .def("bind_dma_channel", &NativeCpuDispatcher::bind_dma_channel)
       .def("bind_substitution", &NativeCpuDispatcher::bind_substitution)
+      .def("bind_probe", &NativeCpuDispatcher::bind_probe)
+      .def("drain_replay", &NativeCpuDispatcher::drain_replay)
+      .def("drain_dma", &NativeCpuDispatcher::drain_dma)
       .def("dma_stats", &NativeCpuDispatcher::dma_stats)
       .def("set_dma_capture", &NativeCpuDispatcher::set_dma_capture, py::call_guard<py::gil_scoped_release>())
       .def("dma_timings", &NativeCpuDispatcher::dma_timings)
