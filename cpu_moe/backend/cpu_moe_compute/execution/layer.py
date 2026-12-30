@@ -51,6 +51,15 @@ class CpuExpertExecution:
         )
         self.backend = CpuExpertBackend(params, native_weights=NZWeights(*self.plan.nz_fields))
         self.backend._host_transfer = self
+        # Standalone callers predating balance_mode may still set a transfer cap.
+        mode = getattr(config, "balance_mode", "legacy")
+        limit = getattr(config, "balance_max_transfers", plan.num_slots)
+        if mode == "cpu_only" or (limit == 0 and not config.lrc_enabled):
+            # Fixed residency needs neither calibration nor a transfer cost model.
+            self.native_planner = NativeHostPlanner(
+                plan.num_experts, plan.num_slots, 0, 0, 1, 0, None, [0.0] * plan.num_experts
+            )
+            return
         measured = calibrated_layer_costs(runtime.costs, self.backend, plan, self.stream, mapping.device)
         first, extra, copy, fixed = planner_cost_units(config, measured)
         self.native_planner = NativeHostPlanner(
@@ -59,7 +68,7 @@ class CpuExpertExecution:
             0,  # Each planner owns a single layer of optional LRC history.
             first,
             first + copy,
-            config.balance_max_transfers,
+            limit,
             runtime.new_policy(plan.num_experts),
             [0.0] * plan.num_experts,
             fixed,

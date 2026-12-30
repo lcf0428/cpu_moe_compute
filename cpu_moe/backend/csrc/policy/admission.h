@@ -181,6 +181,14 @@ class NativeHostPlanner {
       if (size == 4) { auto v = int32_t(value); std::memcpy(reinterpret_cast<void*>(p + i * size), &v, size); }
       else std::memcpy(reinterpret_cast<void*>(p + i * size), &value, size);
     };
+    // Fixed residency: leave only misses in the CPU task, without ranking or swapping.
+    if (prefetch_cap < 0 && max_transfers_ == 0 && !lrc_) {
+      for (Id i = 0; i < tokens * topk; ++i) {
+        const Id e = read(ids, i, id_size);
+        if (e < 0 || e >= experts_ || read(mapping, e, map_size) >= 0) write(ids, i, id_size, -1);
+      }
+      return {};
+    }
     std::vector<std::vector<Id>> rows(tokens, std::vector<Id>(topk));
     std::vector<std::vector<double>> scores(tokens, std::vector<double>(topk));
     std::vector<Id> map(experts_);

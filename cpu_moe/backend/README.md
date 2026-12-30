@@ -42,6 +42,8 @@ python -m pip install --no-deps --force-reinstall dist-ascend/cpu_moe_compute-0.
 
 | cpu_moe 开关 | 行为 |
 | --- | --- |
+| `balance_mode=cpu_only` | Default. Keep the initial expert slots fixed and compute remaining misses on CPU. |
+| `balance_mode=legacy` | Use the original first-route and extra-route CPU costs with one upload cost per expert. |
 | `lrc_enabled` | 根据每层实际访问历史选择淘汰对象。预测访问不会更新 LRC。 |
 | `prefetch_enabled` | 用当前层激活运行下一层 gate 和框架提供的路由函数，hash 路由同时接收 token ID。每次最多预取 `prefetch_max_transfers` 个专家，默认 1。 |
 | `diagnostics_enabled` | 记录 CPU 计算、任务生命周期和原生 DMA 时间。正常关闭 worker 时刷出 DMA JSONL，默认目录为 `cpu_moe_diagnostics`，可用 `diagnostics_dir` 修改。 |

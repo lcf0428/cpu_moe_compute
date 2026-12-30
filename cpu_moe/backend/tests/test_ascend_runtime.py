@@ -160,3 +160,20 @@ def test_dispatch_trace_closes_cpu_and_dma_logs(tmp_path):
     rows = [json.loads(line) for line in dma_file.read_text().splitlines()]
     assert [row["event"] for row in rows] == ["cpu_moe.native_dma_submit", "cpu_moe.native_dma_flush"]
     assert rows[0]["reference_mono_ns"] == rows[1]["reference_mono_ns"]
+
+
+def test_cpu_misses_keep_static_slots_and_skip_invalid_routes():
+    from cpu_moe_compute._dispatch import NativeHostPlanner
+
+    planner = NativeHostPlanner(6, 2, 0, 0, 1, 0, None, [0.0] * 6)
+    mapping = torch.tensor([-1, 1, -1, -1, 0, -1])
+    scores = torch.ones(2, 3)
+    for rows, expected in (
+        ([[1, 4, 1], [4, 1, 4]], [[-1] * 3] * 2),
+        ([[0, 2, 3], [2, 5, 0]], [[0, 2, 3], [2, 5, 0]]),
+        ([[1, 0, -1], [3, 4, 6]], [[-1, 0, -1], [3, -1, -1]]),
+    ):
+        ids = torch.tensor(rows)
+        assert planner.prepare(ids.data_ptr(), scores.data_ptr(), mapping.data_ptr(), 2, 3, 8, 8) == []
+        assert ids.tolist() == expected
+        assert mapping.tolist() == [-1, 1, -1, -1, 0, -1]

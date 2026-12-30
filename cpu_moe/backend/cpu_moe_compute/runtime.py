@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native CPU execution over caller-owned resident slots and prepared host weights."""
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
@@ -8,6 +11,22 @@ import torch
 from cpu_moe_compute.execution.layer import CpuExpertExecution
 from cpu_moe_compute.placement.affinity import plan_cpu_moe_affinity
 from cpu_moe_compute.transfer.weights import NativeWeightPlan
+
+
+@dataclass(frozen=True)
+class CpuMissConfig:
+    """Single-pool execution with automatic placement and optional slot replacement."""
+
+    cpuinfer_threads: int
+    max_num_tokens: int
+    balance_mode: str = "cpu_only"
+    threadpool_count = 1
+    numa_nodes = host_weight_numa_node = native_dispatch_dma_cpu = None
+    lrc_enabled = prefetch_enabled = False
+
+    def __post_init__(self):
+        if self.balance_mode not in ("cpu_only", "legacy"):
+            raise ValueError(f"Unsupported CPU MoE balance_mode: {self.balance_mode!r}")
 
 
 @lru_cache
@@ -50,7 +69,7 @@ class CpuMoeRuntime:
         plan = NativeWeightPlan(resident, prepared, num_experts, num_slots)
         layer = CpuExpertExecution(self, len(self.layers), plan, mapping, top_k, hidden_size, intermediate_size)
         self.layers.append(layer)
-        if self.config.diagnostics_enabled and len(self.layers) == 1:
+        if getattr(self.config, "diagnostics_enabled", False) and len(self.layers) == 1:
             from cpu_moe_compute.dispatch.poll_submission import _WORKER
 
             _WORKER.start_diagnostics(self.config.diagnostics_dir)
