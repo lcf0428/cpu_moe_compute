@@ -176,6 +176,11 @@ class _CpuExpertTask:
         self._host_context.ready.wait(self._stream)
         self._weight_wait_enqueued = True
 
+    def effective_ids(self, rows):
+        # The poller publishes these before weight_ready, even with no DMA loads.
+        self.wait_for_weights()
+        return self._host_context.substitution.ids[:rows].to(self._hidden_states.device, non_blocking=True)
+
     def combine(self, routed_out, cpu_output):
         from cpu_moe_compute.transfer.mapped_combine import mapped_combine
 
@@ -264,6 +269,7 @@ class CpuExpertBackend:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        substitution=None,
     ):
         if layer_idx != self.config.layer_idx:
             raise ValueError(f"backend belongs to layer {self.config.layer_idx}, got submit for layer {layer_idx}")
@@ -308,19 +314,19 @@ class CpuExpertBackend:
             raise RuntimeError("CPU MoE requires an initialized expert transfer planner")
         hidden_states = hidden_states.contiguous()
         if _graph_capture_active():
-            return self._submit_graph(hidden_states, topk_ids, topk_weights)
+            return self._submit_graph(hidden_states, topk_ids, topk_weights, substitution)
 
-        return self._submit_host_eager(hidden_states, topk_ids, topk_weights)
+        return self._submit_host_eager(hidden_states, topk_ids, topk_weights, substitution)
 
-    def _submit_host_eager(self, hidden_states, topk_ids, topk_weights):
+    def _submit_host_eager(self, hidden_states, topk_ids, topk_weights, substitution):
         from cpu_moe_compute.dispatch.native_submission import EagerSubmission
         from cpu_moe_compute.dispatch.poll_submission import _WORKER
 
         stream = _current_stream(hidden_states.device)
         if self._eager_submission is None:
-            self._eager_submission = EagerSubmission(_WORKER, self, hidden_states, stream)
+            self._eager_submission = EagerSubmission(_WORKER, self, hidden_states, stream, substitution)
         site = self._eager_submission
-        result = site.publish(stream, hidden_states, topk_ids, topk_weights)
+        result = site.publish(stream, hidden_states, topk_ids, topk_weights, substitution)
         task = _CpuExpertTask(self, hidden_states, stream, site.output_ready, result, None, site)
         self._in_flight = task
         return task
@@ -330,6 +336,7 @@ class CpuExpertBackend:
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
+        substitution=None,
     ) -> _CpuExpertTask:
         """Record this layer's CPU MoE into the graph being captured.
 
@@ -360,6 +367,11 @@ class CpuExpertBackend:
             cpu_stream.wait_event(inputs_ready)
             output_ready.reset(cpu_stream)
             context.stage(cpu_stream)
+            if substitution is not None:
+                from cpu_moe_compute.dispatch.native_submission import SubstitutionBuffers
+
+                context.substitution = SubstitutionBuffers(self.config, topk_ids.size(0), substitution[2])
+                context.substitution.stage(substitution)
             # D2H：把 hidden states、专家 ID 和权重拷到 CPU 缓冲区。
             self._wrapper.copy_inputs_to_cpu_buffers(hidden_states, topk_ids, topk_weights)
             from cpu_moe_compute.dispatch import poll_submission

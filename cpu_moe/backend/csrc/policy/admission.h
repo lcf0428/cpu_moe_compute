@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "policy/greedy.h"
+#include "policy/resident_substitution.h"
 #include <optional>
 #include <stdexcept>
 
@@ -44,6 +45,12 @@ class NativeHostPlanner {
 
   NativePlan plan(std::vector<std::vector<Id>> ids,
                   std::vector<std::vector<double>> weights, std::vector<Id> mapping) {
+    return plan_impl(std::move(ids), std::move(weights), std::move(mapping), nullptr);
+  }
+
+ private:
+  NativePlan plan_impl(std::vector<std::vector<Id>> ids, std::vector<std::vector<double>> weights,
+                       std::vector<Id> mapping, const ResidentSubstitution* substitution) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (mapping.size() != size_t(experts_) || ids.size() != weights.size())
       throw std::invalid_argument("Host route/mapping shape mismatch");
@@ -66,7 +73,12 @@ class NativeHostPlanner {
         protected_ids.insert(e);
       }
     }
-    for (Id e = 0; e < experts_; ++e) scores_[e] = scores_[e] * 0.99 + counts[e];
+    // Restore original demand in integer counts before decay to preserve history ties.
+    // Slot protection and transfer costs still use the effective routes.
+    for (Id e = 0; e < experts_; ++e) {
+      const Id demand = counts[e] + (substitution ? substitution->demand_delta(e) : 0);
+      scores_[e] = scores_[e] * 0.99 + demand;
+    }
     std::vector<Id> residents, cold, targets, missing;
     for (Id s = 0; s < slots_; ++s) if (owners[s] < 0) targets.push_back(s);
     // Python owners are inserted in expert-ID order, not slot order.
@@ -115,6 +127,7 @@ class NativeHostPlanner {
     return out;
   }
 
+ public:
   // Predictions read the target layer's history; they are NOT observations.
   NativePlan plan_prefetch(const std::vector<std::vector<Id>>& ids,
                            const std::vector<std::vector<double>>& weights,
@@ -160,8 +173,10 @@ class NativeHostPlanner {
   }
 
   std::vector<std::pair<Id, Id>> prepare(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
-                                       Id tokens, Id topk, int id_size, int map_size) {
-    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, -1);
+                                       Id tokens, Id topk, int id_size, int map_size,
+                                       const ResidentSubstitution* substitution = nullptr) {
+    if (substitution && substitution->experts() != experts_) throw std::invalid_argument("Substitution expert mismatch");
+    return prepare_impl(ids, weights, mapping, tokens, topk, id_size, map_size, -1, substitution);
   }
   std::vector<std::pair<Id, Id>> prepare_prefetch(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                                        Id tokens, Id topk, int id_size, int map_size, Id cap) {
@@ -189,7 +204,8 @@ class NativeHostPlanner {
   }
 
   std::vector<std::pair<Id, Id>> prepare_impl(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
-                                       Id tokens, Id topk, int id_size, int map_size, Id prefetch_cap) {
+                                       Id tokens, Id topk, int id_size, int map_size, Id prefetch_cap,
+                                       const ResidentSubstitution* substitution = nullptr) {
     if (!ids || !weights || !mapping || tokens < 1 || topk < 1 ||
         (id_size != 4 && id_size != 8) || (map_size != 4 && map_size != 8))
       throw std::invalid_argument("Invalid native pinned route buffers");
@@ -218,7 +234,7 @@ class NativeHostPlanner {
       scores[r][c] = read_scalar<float>(reinterpret_cast<void*>(weights + (r * topk + c) * sizeof(float)));
     }
     auto out = prefetch_cap >= 0 ? plan_prefetch(rows, scores, std::move(map), prefetch_cap)
-                                : plan(std::move(rows), std::move(scores), std::move(map));
+                                : plan_impl(std::move(rows), std::move(scores), std::move(map), substitution);
     for (Id e = 0; e < experts_; ++e) write(mapping, e, map_size, out.mapping[e]);
     if (prefetch_cap < 0) for (Id r = 0; r < tokens; ++r) for (Id c = 0; c < topk; ++c) {
       write(ids, r * topk + c, id_size, out.ids[r][c]);

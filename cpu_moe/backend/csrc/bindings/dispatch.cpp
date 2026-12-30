@@ -26,13 +26,19 @@ PYBIND11_MODULE(_dispatch, m) {
       .def("plan", &NativeHostPlanner::plan)
       .def("plan_prefetch", &NativeHostPlanner::plan_prefetch)
       .def("prepare_prefetch", &NativeHostPlanner::prepare_prefetch)
-      .def("prepare", &NativeHostPlanner::prepare);
+      .def("prepare", &NativeHostPlanner::prepare, py::arg("ids"), py::arg("weights"), py::arg("mapping"),
+           py::arg("tokens"), py::arg("topk"), py::arg("id_size"), py::arg("map_size"),
+           py::arg("substitution") = py::none());
   m.attr("NATIVE_CPU_MAX_CHANNELS") = NativeCpuDispatcher::kMaxChannels;
+  py::class_<ResidentSubstitution, std::shared_ptr<ResidentSubstitution>>(m, "ResidentSubstitution")
+      .def(py::init<Id, Id, Id, double, uintptr_t, uintptr_t, uintptr_t>())
+      .def("apply", &ResidentSubstitution::apply);
   py::class_<NativeCpuDispatcher>(m, "NativeCpuDispatcher")
       .def(py::init<py::object, uintptr_t, uintptr_t, int, int>())
       .def("configure_dma", &NativeCpuDispatcher::configure_dma)
       .def("add_dma_layer", &NativeCpuDispatcher::add_dma_layer)
       .def("bind_dma_channel", &NativeCpuDispatcher::bind_dma_channel)
+      .def("bind_substitution", &NativeCpuDispatcher::bind_substitution)
       .def("dma_stats", &NativeCpuDispatcher::dma_stats)
       .def("set_dma_capture", &NativeCpuDispatcher::set_dma_capture, py::call_guard<py::gil_scoped_release>())
       .def("dma_timings", &NativeCpuDispatcher::dma_timings)

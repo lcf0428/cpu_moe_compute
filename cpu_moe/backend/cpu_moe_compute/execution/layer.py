@@ -97,7 +97,11 @@ class CpuExpertExecution:
     def context(self):
         return GraphTransferContext(self)
 
-    def prepare(self, x, ids, weights):
+    def prepare(self, x, ids, weights, *, substitution=None):
+        if substitution is not None:
+            scores, observed, _ = substitution
+            if scores.shape != (ids.size(0), self.log2phy.numel()) or observed.numel() != 1:
+                raise ValueError("Expected [tokens, experts] routing scores and one observation count")
         if self.greedy and self.native_planner is None:
             raise RuntimeError("Call calibrate_greedy before submitting CPU MoE work")
         valid = (ids >= 0) & (ids < self.log2phy.numel()) & (weights != 0)
@@ -106,6 +110,7 @@ class CpuExpertExecution:
             hidden_states=x,
             topk_ids=torch.where(valid, ids, -1),
             topk_weights=weights,
+            substitution=substitution,
         )
         task.wait_for_weights()
         if self.prefetch is not None:
@@ -114,7 +119,8 @@ class CpuExpertExecution:
             except BaseException:
                 task.wait()
                 raise
-        slots = self.log2phy[ids.long().clamp(0, self.log2phy.numel() - 1)]
+        logical = ids if substitution is None else task.effective_ids(ids.size(0))
+        slots = self.log2phy[logical.long().clamp(0, self.log2phy.numel() - 1)]
         on_device = valid & (slots >= 0)
         # Match the physical group sizes modeled in GreedyCosts, including padding.
         physical = torch.where(on_device, slots, 0) if self.greedy else slots.clamp_min(0)

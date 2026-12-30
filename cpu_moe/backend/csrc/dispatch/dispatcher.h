@@ -3,6 +3,7 @@
 #include "cpu_moe_dispatch_api.h"
 #include "transfer/dma.h"
 #include "policy/admission.h"
+#include "policy/resident_substitution.h"
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -27,6 +28,7 @@ public:
 
 private:
   struct Channel {
+    std::shared_ptr<ResidentSubstitution> substitution;
     uint32_t* flag; uint32_t seen = 0;
     bool prefetch = false; Id prefetch_cap = 0;
     Id dependency = -1;
@@ -151,7 +153,12 @@ private:
           const Id rows = c.active_rows ? *c.active_rows : c.tokens;
           if (rows < 0 || rows > c.tokens) throw std::runtime_error("Invalid eager CPU MoE batch size");
           std::vector<std::pair<Id, Id>> loads;
-          if (rows) loads = c.planner->prepare(c.ids, c.weights, c.mapping, rows, c.topk, c.id_size, c.map_size);
+          if (c.substitution) {
+            // Save effective logical IDs before prepare masks resident routes for CPU.
+            c.substitution->apply(c.ids, c.mapping, rows, c.map_size);
+          }
+          if (rows) loads = c.planner->prepare(c.ids, c.weights, c.mapping, rows, c.topk, c.id_size, c.map_size,
+                                                c.substitution.get());
           demand_calls_.fetch_add(1, std::memory_order_relaxed);
           if (task) api_->mark(demand_transfer_phase(loads.size()));
           api_->mark("admission_end");
@@ -265,6 +272,15 @@ private:
     if (c.dma_layer) throw std::invalid_argument("Native DMA channel already bound");
     c.mapping_device = mapping_device; c.mapping_bytes = bytes; c.dma_layer = dma_layers_[layer];
     c.dma_bound.store(true, std::memory_order_release);
+  }
+  // Called after binding, before this channel's first input publication.
+  void bind_substitution(unsigned index, std::shared_ptr<ResidentSubstitution> rule) {
+    if (index >= count_.load() || !rule) throw std::invalid_argument("Invalid substitution channel");
+    auto& c = *channels_[index];
+    if (!c.dma_bound.load() || c.prefetch || c.id_size != 8 || c.substitution ||
+        !rule->matches(c.planner->experts(), c.topk, c.tokens))
+      throw std::invalid_argument("Incompatible substitution buffers");
+    c.substitution = std::move(rule);
   }
   void set_dma_capture(bool enabled) {
     std::lock_guard<std::mutex> lock(dma_trace_control_);

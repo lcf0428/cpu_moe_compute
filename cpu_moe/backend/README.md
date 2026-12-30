@@ -38,7 +38,7 @@ python -m pip wheel --no-build-isolation --no-deps ./cpu_moe/backend -w dist-asc
 python -m pip install --no-deps --force-reinstall dist-ascend/cpu_moe_compute-0.3.0-*.whl
 ```
 
-这个 wheel 包含 CPU 数值内核、原生派发、流同步扩展和映射内存合并算子。V2 通过 `cpu_moe_compute.runtime.CpuMoeRuntime` 注册专家层。实际计算始终消费框架 router 返回的 ID 和权重。
+这个 wheel 包含 CPU 数值内核、原生派发、流同步扩展和映射内存合并算子。V2 通过 `cpu_moe_compute.runtime.CpuMoeRuntime` 注册专家层。默认使用框架 router 返回的 ID 和权重。开启 `expert_offload_config.resident_substitution` 时，支持 `cpu_only`、`legacy` 和 `greedy`。后两种模式先按当前驻留表近似替换，保护本轮使用的驻留专家，再对剩余缺失专家分配 CPU 计算和权重搬运。热度按原始路由更新。原生调度线程回传替换后的逻辑 ID，NPU 通过 `log2phy` 查驻留槽位，路由权重保持不变。
 
 | cpu_moe 开关 | 行为 |
 | --- | --- |

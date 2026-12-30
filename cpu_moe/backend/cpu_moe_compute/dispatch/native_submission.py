@@ -129,6 +129,8 @@ class NativePollWorker:
             context.transfer.log2phy.data_ptr(),
             context.mapping.numel() * context.mapping.element_size(),
         )
+        if getattr(context, "substitution", None) is not None:
+            self.engine.bind_substitution(index, context.substitution.rule)
         context.native_channel = index
 
     def register_prefetch(self, site, cap):
@@ -174,10 +176,33 @@ class NativePollWorker:
             atexit.unregister(self.close)
 
 
+class SubstitutionBuffers:
+    """Pinned addresses registered once per eager channel or captured graph."""
+
+    def __init__(self, config, rows, threshold):
+        from cpu_moe_compute._dispatch import ResidentSubstitution
+
+        self.threshold = threshold
+        self.scores = torch.empty((rows, config.num_experts), dtype=torch.float32, device="cpu", pin_memory=True)
+        self.observed = torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True)
+        self.ids = torch.empty((rows, config.top_k), dtype=torch.int64, device="cpu", pin_memory=True)
+        self.rule = ResidentSubstitution(
+            config.num_experts, config.top_k, rows, threshold,
+            self.scores.data_ptr(), self.observed.data_ptr(), self.ids.data_ptr(),
+        )
+
+    def stage(self, substitution):
+        scores, observed, threshold = substitution
+        if threshold != self.threshold:
+            raise ValueError("Cannot change the substitution band on a registered channel")
+        self.scores[: scores.size(0)].copy_(scores, non_blocking=True)
+        self.observed.copy_(observed, non_blocking=True)
+
+
 class EagerSubmission:
     """One reusable native channel per layer. Only active rows cross the bus."""
 
-    def __init__(self, worker, backend, hidden, stream):
+    def __init__(self, worker, backend, hidden, stream, substitution=None):
         from cpu_moe_compute.transfer.ready_event import NativeReadyEvent
 
         self.transfer = backend._host_transfer
@@ -201,6 +226,9 @@ class EagerSubmission:
             self.result = arm_graph_result(worker.device, shape, -1 - len(worker.channels))
         else:
             self.result = torch.empty_like(self.inputs, pin_memory=True)
+        self.substitution = (
+            None if substitution is None else SubstitutionBuffers(backend.config, backend.max_num_tokens, substitution[2])
+        )
         worker.register_cpu_buffers(
             backend,
             self,
@@ -214,7 +242,9 @@ class EagerSubmission:
             variable_batch=True,
         )
 
-    def publish(self, stream, hidden, ids, weights):
+    def publish(self, stream, hidden, ids, weights, substitution=None):
+        if (self.substitution is None) != (substitution is None):
+            raise ValueError("Cannot change substitution mode on a registered channel")
         # Earlier consumers (including mapped combine) precede the next reset
         # on the same stream. Carry that dependency over a compute-stream change.
         if stream != self.stream:
@@ -227,6 +257,8 @@ class EagerSubmission:
         self.inputs[:count].copy_(hidden.reshape(count, self.inputs.size(1)).to(self.inputs.dtype), non_blocking=True)
         self.ids[:count].copy_(ids.to(self.ids.dtype), non_blocking=True)
         self.weights[:count].copy_(weights.to(self.weights.dtype), non_blocking=True)
+        if self.substitution is not None:
+            self.substitution.stage(substitution)
         self.rows.copy_(self.device_rows.fill_(count), non_blocking=True)
         self.device_flag.add_(1)
         self.host_flag.copy_(self.device_flag, non_blocking=True)
