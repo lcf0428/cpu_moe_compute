@@ -25,7 +25,7 @@ class CpuMissConfig:
     lrc_enabled = prefetch_enabled = False
 
     def __post_init__(self):
-        if self.balance_mode not in ("cpu_only", "legacy"):
+        if self.balance_mode not in ("cpu_only", "legacy", "greedy"):
             raise ValueError(f"Unsupported CPU MoE balance_mode: {self.balance_mode!r}")
 
 
@@ -74,6 +74,19 @@ class CpuMoeRuntime:
 
             _WORKER.start_diagnostics(self.config.diagnostics_dir)
         return layer
+
+    def calibrate_greedy(self, run_npu):
+        """Warm up once before graph capture. V2 requires identical layer layouts."""
+        from cpu_moe_compute.policy.greedy import calibrate
+
+        if self.config.balance_mode != "greedy" or not self.layers:
+            raise RuntimeError("Greedy calibration requires registered greedy layers")
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Warm up greedy CPU MoE before graph capture")
+        first = self.layers[0]
+        costs = calibrate(first.backend, first.plan, first.log2phy, run_npu)
+        for layer in self.layers:
+            layer.install_greedy(costs)
 
     def link_prefetch(self, source, target, gate, select):
         if self.config.prefetch_enabled:

@@ -14,6 +14,7 @@ classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: C+
 
 [project.optional-dependencies]
 ascend = ["torch"]
+greedy = ["scipy"]
 
 [project.urls]
 Repository = "https://github.com/yxk-fdu/cpu_moe_compute"

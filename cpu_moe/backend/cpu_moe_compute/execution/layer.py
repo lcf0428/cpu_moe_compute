@@ -23,6 +23,8 @@ class GraphTransferContext:
 
 
 class CpuExpertExecution:
+    greedy = False
+
     def __init__(self, runtime, layer_idx, plan, mapping, top_k, hidden_size, intermediate_size):
         from cpu_moe_compute._dispatch import NativeHostPlanner
         from cpu_moe_compute.execution.nz_experts import NZWeights
@@ -53,6 +55,11 @@ class CpuExpertExecution:
         self.backend._host_transfer = self
         # Standalone callers predating balance_mode may still set a transfer cap.
         mode = getattr(config, "balance_mode", "legacy")
+        self.greedy = mode == "greedy"
+        if self.greedy:
+            # The first warmup forward supplies the actual NPU quantization path.
+            self.native_planner = None
+            return
         limit = getattr(config, "balance_max_transfers", plan.num_slots)
         if mode == "cpu_only" or (limit == 0 and not config.lrc_enabled):
             # Fixed residency needs neither calibration nor a transfer cost model.
@@ -75,13 +82,30 @@ class CpuExpertExecution:
             extra,
         )
 
+    def install_greedy(self, costs):
+        from cpu_moe_compute._dispatch import NativeHostPlanner
+
+        if self.native_planner is not None:
+            raise RuntimeError("Cannot replace a registered CPU MoE planner")
+        experts = self.plan.num_experts
+        slots = self.plan.num_slots
+        planner = NativeHostPlanner(experts, slots, 0, 0, 1, slots if costs is not None else 0, None, [0.0] * experts)
+        if costs is not None:
+            planner.configure_greedy(costs)
+        self.native_planner = planner
+
     def context(self):
         return GraphTransferContext(self)
 
     def prepare(self, x, ids, weights):
+        if self.greedy and self.native_planner is None:
+            raise RuntimeError("Call calibrate_greedy before submitting CPU MoE work")
         valid = (ids >= 0) & (ids < self.log2phy.numel()) & (weights != 0)
         task = self.backend.submit(
-            layer_idx=self.layer_idx, hidden_states=x, topk_ids=torch.where(valid, ids, -1), topk_weights=weights
+            layer_idx=self.layer_idx,
+            hidden_states=x,
+            topk_ids=torch.where(valid, ids, -1),
+            topk_weights=weights,
         )
         task.wait_for_weights()
         if self.prefetch is not None:
@@ -92,4 +116,7 @@ class CpuExpertExecution:
                 raise
         slots = self.log2phy[ids.long().clamp(0, self.log2phy.numel() - 1)]
         on_device = valid & (slots >= 0)
-        return slots.clamp_min(0).to(ids.dtype), torch.where(on_device, weights, 0), task
+        # Match the physical group sizes modeled in GreedyCosts, including padding.
+        physical = torch.where(on_device, slots, 0) if self.greedy else slots.clamp_min(0)
+        physical, scores = physical.to(ids.dtype), torch.where(on_device, weights, 0)
+        return physical, scores, task

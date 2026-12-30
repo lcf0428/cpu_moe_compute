@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "policy/lrc.h"
+#include "policy/greedy.h"
+#include <optional>
 #include <stdexcept>
 
 struct NativePlan {
@@ -16,6 +17,7 @@ class NativeHostPlanner {
   Id experts_, slots_, layer_, numerator_, denominator_, max_transfers_, npu_fixed_cost_, cpu_extra_cost_;
   Policy* lrc_;
   std::vector<double> scores_;
+  std::optional<GreedyCosts> greedy_;
   std::mutex mutex_;
  public:
   NativeHostPlanner(Id experts, Id slots, Id layer, Id numerator, Id denominator,
@@ -29,6 +31,12 @@ class NativeHostPlanner {
         numerator > denominator || max_transfers < 0 || npu_fixed_cost < 0 || cpu_extra_cost_ < 0 ||
         scores_.size() != size_t(experts))
       throw std::invalid_argument("Invalid native planner configuration");
+  }
+
+  void configure_greedy(GreedyCosts costs) {
+    costs.validate();
+    std::lock_guard<std::mutex> lock(mutex_);
+    greedy_ = std::move(costs);
   }
 
   Id experts() const { return experts_; }
@@ -81,20 +89,14 @@ class NativeHostPlanner {
       if (counts[a] != counts[b]) return counts[a] > counts[b];
       return scores_[a] == scores_[b] ? a < b : scores_[a] > scores_[b];
     });
-    const auto cpu_cost = [&](Id e) -> __int128 {
-      return numerator_ + static_cast<__int128>(counts[e] - 1) * cpu_extra_cost_;
-    };
-    Id n = 0;
-    __int128 remaining_cpu = 0;
-    for (Id e : missing) remaining_cpu += cpu_cost(e);
-    const Id copy_unit = denominator_ - numerator_;
-    __int128 best_cost = std::max(remaining_cpu, static_cast<__int128>(npu_fixed_cost_));
     const Id limit = std::min<Id>({Id(missing.size()), Id(targets.size()), max_transfers_});
-    for (Id copied = 1; copied <= limit; ++copied) {
-      remaining_cpu -= cpu_cost(missing[copied - 1]);
-      __int128 copy_cost = static_cast<__int128>(copied) * copy_unit + npu_fixed_cost_;
-      __int128 cost = std::max(remaining_cpu, copy_cost);
-      if (cost < best_cost) { best_cost = cost; n = copied; }
+    Id n;
+    if (greedy_) {
+      Id routes = 0;
+      for (const auto& row : ids) routes += row.size();
+      n = greedy_->prefix(missing, targets, counts, mapping, ids.size(), routes, limit);
+    } else {
+      n = legacy_prefix(missing, counts, limit);
     }
     NativePlan out{mapping, {}, std::move(ids), std::move(weights)};
     for (Id i = 0; i < n; ++i) {
@@ -168,6 +170,24 @@ class NativeHostPlanner {
   }
 
  private:
+  Id legacy_prefix(const std::vector<Id>& missing, const std::vector<Id>& counts, Id limit) const {
+    const auto cpu_cost = [&](Id e) -> __int128 {
+      return numerator_ + static_cast<__int128>(counts[e] - 1) * cpu_extra_cost_;
+    };
+    Id n = 0;
+    __int128 remaining_cpu = 0;
+    for (Id e : missing) remaining_cpu += cpu_cost(e);
+    const Id copy_unit = denominator_ - numerator_;
+    __int128 best_cost = std::max(remaining_cpu, static_cast<__int128>(npu_fixed_cost_));
+    for (Id copied = 1; copied <= limit; ++copied) {
+      remaining_cpu -= cpu_cost(missing[copied - 1]);
+      __int128 copy_cost = static_cast<__int128>(copied) * copy_unit + npu_fixed_cost_;
+      __int128 cost = std::max(remaining_cpu, copy_cost);
+      if (cost < best_cost) { best_cost = cost; n = copied; }
+    }
+    return n;
+  }
+
   std::vector<std::pair<Id, Id>> prepare_impl(uintptr_t ids, uintptr_t weights, uintptr_t mapping,
                                        Id tokens, Id topk, int id_size, int map_size, Id prefetch_cap) {
     if (!ids || !weights || !mapping || tokens < 1 || topk < 1 ||

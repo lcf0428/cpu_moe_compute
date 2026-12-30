@@ -7,6 +7,12 @@
 PYBIND11_MODULE(_dispatch, m) {
 #ifdef __linux__
   m.attr("native_dispatch_api_version") = 1;
+  m.attr("CPU_TOKEN_TILE") = kt_nz::kTokenTile;
+  py::class_<GreedyCosts>(m, "GreedyCosts")
+      .def(py::init<Id, Id, Id, Id, Id, Id, Id, Id, std::vector<Id>, std::vector<Id>>(),
+           py::arg("cpu_start"), py::arg("cpu_expert"), py::arg("cpu_tile"), py::arg("cpu_route"),
+           py::arg("copy"), py::arg("npu_expert"), py::arg("npu_tile"), py::arg("width"),
+           py::arg("cpu_empty"), py::arg("npu_start"));
   py::class_<NativePlan>(m, "NativePlan")
       .def_readonly("mapping", &NativePlan::mapping).def_readonly("loads", &NativePlan::loads)
       .def_readonly("cpu_ids", &NativePlan::ids).def_readonly("cpu_weights", &NativePlan::weights);
@@ -16,6 +22,7 @@ PYBIND11_MODULE(_dispatch, m) {
            py::arg("denominator"), py::arg("max_transfers"),
            py::arg("lrc"), py::arg("scores"), py::arg("npu_fixed_cost") = 0,
            py::arg("cpu_extra_cost") = -1, py::keep_alive<1, 8>())
+      .def("configure_greedy", &NativeHostPlanner::configure_greedy)
       .def("plan", &NativeHostPlanner::plan)
       .def("plan_prefetch", &NativeHostPlanner::plan_prefetch)
       .def("prepare_prefetch", &NativeHostPlanner::prepare_prefetch)
